@@ -1,0 +1,388 @@
+<!--
+  Copyright (c) 2024-2026 Nexapp Technologies Pvt Ltd. All rights reserved.
+-->
+
+<script setup lang="ts">
+import { ref, onMounted } from 'vue';
+import { useI18n } from 'vue-i18n';
+import axios from 'axios';
+import { getSDControllerApiEndpoint } from '@/lib/config';
+import { useNotificationsStore } from '@/stores/notifications';
+import {
+  NeToggle,
+  NeTextInput,
+  NeButton, NeHeading, NeTooltip, NeCombobox, NeBadge
+} from '@nethesis/vue-components';
+import { FontAwesomeIcon } from '@fortawesome/vue-fontawesome'
+import { Saved, Success } from '@/lib/tost';
+
+const { t } = useI18n();
+const notificationsStore = useNotificationsStore();
+
+const service = ref(false);
+const snmpVersion = ref('2c');
+const loading = ref(false);
+const saving = ref(false);
+const errorBag = ref<{ [key: string]: string }>({});
+
+const community = ref('');
+const port = ref('');
+const trapIp = ref('');
+const trapPort = ref('');
+const clientaddr = ref('');
+
+const snmp3port = ref('');
+const username = ref('');
+const password = ref('');
+const hash = ref('');
+const encryption = ref('');
+const encryptionKey = ref('');
+
+onMounted(fetchConfiguration);
+
+async function fetchConfiguration() {
+  try {
+    loading.value = true;
+    const res = await axios.post(`${getSDControllerApiEndpoint()}/snmp`, {
+      method: 'get-config',
+      payload: {}
+    });
+
+    if (res.data.code === 200) {
+      const config = res.data.data;
+      service.value = config.service === 'enable';
+      snmpVersion.value = config.version || '2c';
+
+      if (snmpVersion.value === '2c' && config.snmpv2) {
+        community.value = config.snmpv2.community || '';
+        port.value = config.snmpv2.port || '';
+        trapIp.value = config.snmpv2.trap_ip || '';
+        trapPort.value = config.snmpv2.trap_port || '';
+      }
+
+      if (snmpVersion.value === '3' && config.snmpv3?.account?.[0]) {
+        const acc = config.snmpv3.account[0];
+        username.value = acc.username || '';
+        password.value = acc.password || '';
+        hash.value = acc.hash || '';
+        encryption.value = acc.encrypt || '';
+        encryptionKey.value = acc.key || '';
+        snmp3port.value = config.snmpv3.port || '';
+        clientaddr.value = config.snmpv3.clientaddr || '';
+      }
+    }
+  } catch {
+    console.error('Fetch failed');
+  } finally {
+    loading.value = false;
+  }
+}
+
+function validate(): boolean {
+  errorBag.value = {};
+
+  const isRequired = (val: any) => typeof val === 'string' && val.trim() !== '';
+  const isPortValid = (val: string) =>
+    /^\d+$/.test(val) && Number(val) >= 1 && Number(val) <= 65535;
+  const isStrLen = (val: string, max: number) =>
+    isRequired(val) && val.length <= max;
+  const isStrLenRange = (val: string, min: number, max: number) =>
+    isRequired(val) && val.length >= min && val.length <= max;
+  const isValidIPv4 = (val: string) =>
+    /^((25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)(\.|$)){4}$/.test(val);
+
+  if (!['2c', '3'].includes(snmpVersion.value)) {
+    errorBag.value.snmpVersion = 'Invalid SNMP version';
+  }
+
+  if (snmpVersion.value === '2c') {
+    if (!isPortValid(port.value)) errorBag.value.port = 'Port must be 1–65535';
+    if (!isStrLen(community.value, 32)) errorBag.value.community = 'Max 32 characters';
+    if (!isValidIPv4(trapIp.value)) errorBag.value.trapIp = 'Invalid IP address';
+    if (!isPortValid(trapPort.value)) errorBag.value.trapPort = 'Trap port must be 1–65535';
+  }
+
+  if (snmpVersion.value === '3') {
+    if (!isPortValid(snmp3port.value)) errorBag.value.snmp3port = 'Port must be 1–65535';
+    if (!isValidIPv4(clientaddr.value)) errorBag.value.clientaddr = 'Invalid IP address';
+    if (!isRequired(username.value)) {
+      errorBag.value.username = 'Username is required';
+    } else if (!isStrLen(username.value, 32)) {
+      errorBag.value.username = 'Max 32 characters';
+    }
+    if (!isRequired(password.value)) {
+      errorBag.value.password = 'Password is required';
+    } else if (!isStrLen(password.value, 32)) {
+      errorBag.value.password = 'Max 32 characters';
+    }
+    if (!hash.value) errorBag.value.hash = 'Hash is required';
+    if (!encryption.value) errorBag.value.encryption = 'Encryption is required';
+    if (!isStrLenRange(encryptionKey.value, 8, 32))
+      errorBag.value.encryptionKey = 'Length must be 8–32 characters';
+  }
+  return Object.keys(errorBag.value).length === 0;
+}
+
+async function saveSettings() {
+  if (service.value && !validate()) return;
+  saving.value = true;
+
+  try {
+    const payload: any = {
+      service: service.value ? 'enable' : 'disable',
+      version: snmpVersion.value
+    };
+
+    if (snmpVersion.value === '2c') {
+      payload.snmpv2 = {
+        community: community.value,
+        port: port.value,
+        trap_ip: trapIp.value,
+        trap_port: trapPort.value
+      };
+    }
+
+    if (snmpVersion.value === '3') {
+      payload.snmpv3 = {
+        port: snmp3port.value,
+        clientaddr: clientaddr.value,
+        account: [{
+          username: username.value,
+          password: password.value,
+          hash: hash.value,
+          encrypt: encryption.value,
+          key: encryptionKey.value
+        }]
+      };
+    }
+
+    const res = await axios.post(`${getSDControllerApiEndpoint()}/snmp`, {
+      method: 'set-config',
+      payload
+    });
+
+    if (res.data.code === 200) {
+      notificationsStore.createNotification({
+        title: Success,
+        description: Saved,
+        kind: 'success'
+      });
+    } else {
+      throw new Error('Server error');
+    }
+  } catch (err) {
+    notificationsStore.createNotification({
+      title: 'Error',
+      description: 'Failed to save settings',
+      kind: 'danger'
+    });
+  } finally {
+    saving.value = false;
+  }
+}
+</script>
+
+<template>
+  <NeHeading tag="h3" class="mb-2">
+    <FontAwesomeIcon :icon="['fas', 'tower-broadcast']" class="mr-2 h-5 w-5" aria-hidden="true" />
+    {{ t('SNMP') }}
+  </NeHeading>
+  <p class="mb-6 max-w-2xl text-sm font-normal text-gray-500 dark:text-gray-400">
+    Configure SNMP settings, including version selection, user account details, and encryption for secure network
+    management.
+  </p>
+
+  <div class="rounded-lg border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-900">
+    <NeToggle v-model="service" :topLabel="t('Service')" :label="service ? 'Enable' : 'Disable'" />
+
+    <template v-if="service">
+      <!-- Version Selector -->
+      <div class="mt-5 max-w-xs">
+        <NeCombobox v-model="snmpVersion" :options="[
+          { label: 'SNMPv2c', id: '2c' },
+          { label: 'SNMPv3', id: '3' }
+        ]" :label="t('SNMP Version')" :noResultsLabel="t('ne_combobox.no_results')"
+          :limitedOptionsLabel="t('ne_combobox.limited_options_label')"
+          :noOptionsLabel="t('ne_combobox.no_options_label')" :selected-label="t('ne_combobox.selected')"
+          :user-input-label="t('ne_combobox.user_input_label')" :optionalLabel="t('common.optional')" />
+      </div>
+
+      <!-- SNMPv2c Configuration -->
+      <template v-if="snmpVersion === '2c'">
+        <div class="mt-5">
+          <div class="mb-3 flex items-center gap-2">
+            <FontAwesomeIcon :icon="['fas', 'network-wired']" class="h-4 w-4 text-indigo-500" aria-hidden="true" />
+            <h5 class="text-sm font-semibold text-gray-900 dark:text-gray-100">SNMPv2c Settings</h5>
+          </div>
+          <div
+            class="rounded-md border border-gray-100 bg-gray-50 p-4 dark:border-gray-700 dark:bg-gray-800/50 flex flex-col gap-y-3">
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <NeTextInput v-model="port" :invalidMessage="errorBag.port" :label="t('Port')"
+                :placeholder="t('Enter Port Number')">
+                <template #tooltip>
+                  <NeTooltip>
+                    <template #content>Enter the configured SNMP port number</template>
+                  </NeTooltip>
+                </template>
+              </NeTextInput>
+
+              <NeTextInput v-model="community" :invalidMessage="errorBag.community" :label="t('Community')"
+                :placeholder="t('Enter Community')">
+                <template #tooltip>
+                  <NeTooltip>
+                    <template #content>Enter the community secret</template>
+                  </NeTooltip>
+                </template>
+              </NeTextInput>
+            </div>
+
+            <!-- Trap Settings Sub-section -->
+            <div class="mt-2 flex items-center gap-2">
+              <FontAwesomeIcon :icon="['fas', 'bell']" class="h-3.5 w-3.5 text-amber-500" aria-hidden="true" />
+              <span class="text-xs font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Trap
+                Configuration</span>
+            </div>
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <NeTextInput v-model="trapIp" :invalidMessage="errorBag.trapIp" :label="t('Trap IP')"
+                :placeholder="t('Enter Trap IP')">
+                <template #tooltip>
+                  <NeTooltip>
+                    <template #content>Enter the Trap IP of server</template>
+                  </NeTooltip>
+                </template>
+              </NeTextInput>
+
+              <NeTextInput v-model="trapPort" :invalidMessage="errorBag.trapPort" :label="t('Trap Port')"
+                :placeholder="t('Enter Trap Port')">
+                <template #tooltip>
+                  <NeTooltip>
+                    <template #content>Enter the configured TRAP port number</template>
+                  </NeTooltip>
+                </template>
+              </NeTextInput>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <!-- SNMPv3 Configuration -->
+      <template v-else>
+        <!-- Connection Settings -->
+        <div class="mt-5">
+          <div class="mb-3 flex items-center gap-2">
+            <FontAwesomeIcon :icon="['fas', 'plug']" class="h-4 w-4 text-indigo-500" aria-hidden="true" />
+            <h5 class="text-sm font-semibold text-gray-900 dark:text-gray-100">Connection</h5>
+          </div>
+          <div
+            class="rounded-md border border-gray-100 bg-gray-50 p-4 dark:border-gray-700 dark:bg-gray-800/50 flex flex-col gap-y-3">
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <NeTextInput v-model="snmp3port" :invalidMessage="errorBag.snmp3port" :label="t('Port')"
+                :placeholder="t('Enter Port')">
+                <template #tooltip>
+                  <NeTooltip>
+                    <template #content>Enter the configured SNMP port number</template>
+                  </NeTooltip>
+                </template>
+              </NeTextInput>
+
+              <NeTextInput v-model="clientaddr" :invalidMessage="errorBag.clientaddr" :label="t('Trap IP')"
+                :placeholder="t('Enter Trap IP')">
+                <template #tooltip>
+                  <NeTooltip>
+                    <template #content>Enter the configured TRAP IP</template>
+                  </NeTooltip>
+                </template>
+              </NeTextInput>
+            </div>
+          </div>
+        </div>
+
+        <!-- Authentication -->
+        <div class="mt-5">
+          <div class="mb-3 flex items-center gap-2">
+            <FontAwesomeIcon :icon="['fas', 'user-shield']" class="h-4 w-4 text-emerald-500" aria-hidden="true" />
+            <h5 class="text-sm font-semibold text-gray-900 dark:text-gray-100">Authentication</h5>
+          </div>
+          <div
+            class="rounded-md border border-gray-100 bg-gray-50 p-4 dark:border-gray-700 dark:bg-gray-800/50 flex flex-col gap-y-3">
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <NeTextInput v-model="username" :invalidMessage="errorBag.username" :label="t('Username')"
+                :placeholder="t('Enter Username')">
+                <template #tooltip>
+                  <NeTooltip>
+                    <template #content>Enter the SNMPv3 username configured on your SNMP manager.</template>
+                  </NeTooltip>
+                </template>
+              </NeTextInput>
+
+              <NeTextInput v-model="password" :invalidMessage="errorBag.password" :label="t('Password')"
+                :placeholder="t('Enter Password')" isPassword
+                :showPasswordLabel="t('ne_text_input.show_password')"
+                :hidePasswordLabel="t('ne_text_input.hide_password')">
+                <template #tooltip>
+                  <NeTooltip>
+                    <template #content>Enter the SNMPv3 password configured on your SNMP manager.</template>
+                  </NeTooltip>
+                </template>
+              </NeTextInput>
+            </div>
+
+            <NeCombobox v-model="hash" :options="[
+              { label: 'MD5', id: 'MD5' },
+              { label: 'SHA', id: 'SHA' }
+            ]" :label="t('Hash Algorithm')" class="max-w-xs" :noResultsLabel="t('ne_combobox.no_results')"
+              :limitedOptionsLabel="t('ne_combobox.limited_options_label')"
+              :noOptionsLabel="t('ne_combobox.no_options_label')" :selected-label="t('ne_combobox.selected')"
+              :user-input-label="t('ne_combobox.user_input_label')" :optionalLabel="t('common.optional')" />
+            <p v-if="errorBag.hash" class="text-sm text-rose-700 dark:text-rose-400">{{ errorBag.hash }}</p>
+          </div>
+        </div>
+
+        <!-- Encryption -->
+        <div class="mt-5">
+          <div class="mb-3 flex items-center gap-2">
+            <FontAwesomeIcon :icon="['fas', 'lock']" class="h-4 w-4 text-amber-500" aria-hidden="true" />
+            <h5 class="text-sm font-semibold text-gray-900 dark:text-gray-100">Encryption</h5>
+          </div>
+          <div
+            class="rounded-md border border-gray-100 bg-gray-50 p-4 dark:border-gray-700 dark:bg-gray-800/50 flex flex-col gap-y-3">
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <NeCombobox v-model="encryption" :options="[
+                  { label: 'AES', id: 'AES' },
+                  { label: 'DES', id: 'DES' }
+                ]" :label="t('Encryption Method')" :noResultsLabel="t('ne_combobox.no_results')"
+                  :limitedOptionsLabel="t('ne_combobox.limited_options_label')"
+                  :noOptionsLabel="t('ne_combobox.no_options_label')" :selected-label="t('ne_combobox.selected')"
+                  :user-input-label="t('ne_combobox.user_input_label')" :optionalLabel="t('common.optional')" />
+                <p v-if="errorBag.encryption" class="mt-1 text-sm text-rose-700 dark:text-rose-400">
+                  {{ errorBag.encryption }}
+                </p>
+              </div>
+
+              <NeTextInput v-model="encryptionKey" :invalidMessage="errorBag.encryptionKey"
+                :label="t('Encryption Key')" :placeholder="t('Enter Encryption Key')" isPassword
+                :showPasswordLabel="t('ne_text_input.show_password')"
+                :hidePasswordLabel="t('ne_text_input.hide_password')">
+                <template #tooltip>
+                  <NeTooltip>
+                    <template #content>Enter the privacy password used to encrypt SNMP data traffic.</template>
+                  </NeTooltip>
+                </template>
+              </NeTextInput>
+            </div>
+          </div>
+        </div>
+      </template>
+
+    </template>
+
+    <NeButton class="mt-5" :disabled="saving" :loading="saving" kind="primary" size="lg"
+      @click.prevent="saveSettings()">
+      <template #prefix>
+        <FontAwesomeIcon :icon="['fas', 'floppy-disk']" aria-hidden="true" />
+      </template>
+      {{ t('common.save') }}
+    </NeButton>
+  </div>
+</template>

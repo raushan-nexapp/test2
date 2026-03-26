@@ -1,0 +1,273 @@
+<!--
+  Copyright © 2024-2026 Nexapp Technologies Pvt Ltd. All rights reserved.
+-->
+
+<script setup lang="ts">
+import { ubusCall } from '@/lib/standalone/ubus'
+import { useUciPendingChangesStore } from '@/stores/standalone/uciPendingChanges'
+import {
+  NeBadge,
+  NeButton,
+  NeSkeleton,
+  NeInlineNotification,
+  getAxiosErrorMessage,
+  NeTextInput,
+  NeEmptyState
+} from '@nethesis/vue-components'
+import { onMounted, computed, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+import BlocklistTable from './BlocklistTable.vue'
+import { useRouter } from 'vue-router'
+import { getStandaloneRoutePrefix } from '@/lib/router'
+import SearchBannedIp from '@/components/standalone/security/threat_shield/SearchBannedIp.vue'
+
+export type Blocklist = {
+  name: string
+  type: 'community' | 'enterprise' | 'unknown'
+  enabled: boolean
+  confidence: number
+  description: string
+}
+
+const { t } = useI18n()
+const uciChangesStore = useUciPendingChangesStore()
+const router = useRouter()
+
+const error = ref({
+  notificationTitle: '',
+  notificationDescription: '',
+  notificationDetails: ''
+})
+const fetchError = ref(false)
+const loading = ref(true)
+const isTogglingBlocklistEnabled = ref(false)
+const blocklists = ref<Blocklist[]>([])
+const filter = ref('')
+const isThreatShieldEnabled = ref(false)
+
+// Stats
+const stats = ref({
+  active_bans: 0,
+  feeds_enabled: 0,
+  feeds_total: 0,
+  last_update: '',
+  running: false,
+  feed_counts: {} as Record<string, number>
+})
+const isUpdating = ref(false)
+
+async function fetchStats() {
+  try {
+    const res = await ubusCall('ns.threatshield', 'get-stats')
+    stats.value = res.data.data
+  } catch {
+    // stats are optional, don't block UI
+  }
+}
+
+async function forceUpdateBlocklists() {
+  isUpdating.value = true
+  try {
+    await ubusCall('ns.threatshield', 'force-update')
+    await fetchStats()
+  } catch (err: any) {
+    error.value.notificationTitle = t('standalone.threat_shield.force_update_error')
+    error.value.notificationDescription = t(getAxiosErrorMessage(err))
+  } finally {
+    isUpdating.value = false
+  }
+}
+
+function formatLastUpdate(iso: string): string {
+  if (!iso) return t('standalone.threat_shield.never_updated')
+  try {
+    return new Date(iso).toLocaleString()
+  } catch {
+    return iso
+  }
+}
+
+const filteredBlocklists = computed(() => {
+  return filter.value
+    ? blocklists.value.filter(
+        (x) =>
+          x.name.includes(filter.value) ||
+          x.description.includes(filter.value) ||
+          x.type.includes(filter.value)
+      )
+    : blocklists.value
+})
+
+const isEnterprise = computed(() => {
+  return blocklists.value.some((x) => x.type === 'enterprise')
+})
+
+function cleanError() {
+  error.value = {
+    notificationTitle: '',
+    notificationDescription: '',
+    notificationDetails: ''
+  }
+}
+
+async function fetchBlocklists() {
+  cleanError()
+  fetchError.value = false
+
+  try {
+    loading.value = true
+    blocklists.value = (await ubusCall('ns.threatshield', 'list-blocklist')).data.data
+    isThreatShieldEnabled.value = (
+      await ubusCall('ns.threatshield', 'list-settings')
+    ).data.data.enabled
+    await fetchStats()
+  } catch (err: any) {
+    error.value.notificationTitle = t('error.cannot_retrieve_blocklists')
+    error.value.notificationDescription = t(getAxiosErrorMessage(err))
+    error.value.notificationDetails = err.toString()
+    fetchError.value = true
+  } finally {
+    loading.value = false
+  }
+}
+
+async function toggleBlocklistEnable(blocklist: Blocklist) {
+  cleanError()
+  try {
+    isTogglingBlocklistEnabled.value = true
+    await ubusCall('ns.threatshield', 'edit-blocklist', {
+      blocklist: blocklist.name,
+      enabled: blocklist.enabled
+    })
+    await uciChangesStore.getChanges()
+  } catch (err: any) {
+    console.error(err)
+    await uciChangesStore.getChanges()
+    if (uciChangesStore.numChanges > 0) {
+      // UCI changes were saved successfully despite the error
+    } else {
+      error.value.notificationTitle = blocklist.enabled
+        ? t('error.cannot_enable_blocklist')
+        : t('error.cannot_disable_blocklist')
+      error.value.notificationDescription = t(getAxiosErrorMessage(err))
+      error.value.notificationDetails = err.toString()
+
+      const blocklistToRevert =
+        blocklists.value[blocklists.value.findIndex((x) => x.name === blocklist.name)]!
+      blocklistToRevert.enabled = !blocklistToRevert.enabled
+    }
+  } finally {
+    isTogglingBlocklistEnabled.value = false
+  }
+}
+
+onMounted(() => {
+  fetchBlocklists()
+})
+</script>
+
+<template>
+  <NeSkeleton v-if="loading" :lines="8" size="lg" />
+  <div v-else class="flex flex-col gap-y-6">
+    <NeInlineNotification
+      v-if="error.notificationTitle"
+      kind="error"
+      :title="error.notificationTitle"
+      :description="error.notificationDescription"
+      class="my-2"
+      ><template v-if="error.notificationDetails" #details>
+        {{ error.notificationDetails }}
+      </template></NeInlineNotification
+    >
+    <template v-if="!fetchError">
+      <div class="flex flex-row items-start justify-between">
+        <div>
+          <p class="max-w-2xl text-sm font-normal text-gray-500 dark:text-gray-400">
+            {{ t('standalone.threat_shield.blocklist_description') }}
+          </p>
+          <div v-if="isEnterprise" class="mt-2 flex flex-row gap-x-2">
+            <FontAwesomeIcon
+              :icon="['fas', 'circle-info']"
+              class="h-4 w-4 text-indigo-500 dark:text-indigo-300"
+            />
+            <p>
+              {{ t('standalone.threat_shield.blocklist_subscription_description') }}
+            </p>
+          </div>
+        </div>
+        <NeBadge
+          v-if="isThreatShieldEnabled"
+          :icon="['fas', 'check']"
+          :text="t('standalone.threat_shield.threat_shield_enabled')"
+          kind="success"
+        />
+      </div>
+
+      <div v-if="!isThreatShieldEnabled" class="rounded-xl border border-gray-200 bg-white p-8 dark:border-gray-700 dark:bg-gray-900">
+      <NeEmptyState
+        :title="t('standalone.threat_shield.threat_shield_disabled')"
+        :icon="['fas', 'shield']"
+        ><NeButton
+          kind="primary"
+          @click="
+            () => {
+              router.push(`${getStandaloneRoutePrefix()}/security/threat-shield-ip?tab=settings`)
+            }
+          "
+          ><template #prefix>
+            <font-awesome-icon
+              :icon="['fas', 'arrow-right']"
+              class="h-4 w-4"
+              aria-hidden="true"
+            /> </template
+          >{{ t('standalone.threat_shield.go_to_settings') }}</NeButton
+        ></NeEmptyState>
+      </div>
+      <template v-else>
+        <!-- Stats bar -->
+        <div class="flex flex-wrap items-center gap-4">
+          <NeBadge
+            :text="`${t('standalone.threat_shield.active_bans')}: ${stats.active_bans}`"
+            kind="error"
+          />
+          <NeBadge
+            :text="`${t('standalone.threat_shield.feeds_enabled_count')}: ${stats.feeds_enabled}/${stats.feeds_total}`"
+            kind="success"
+          />
+          <NeBadge
+            :text="`${t('standalone.threat_shield.last_updated')}: ${formatLastUpdate(stats.last_update)}`"
+            kind="secondary"
+          />
+          <NeButton
+            kind="secondary"
+            size="sm"
+            :disabled="isUpdating"
+            :loading="isUpdating"
+            @click="forceUpdateBlocklists"
+          >
+            {{ t('standalone.threat_shield.update_blocklists') }}
+          </NeButton>
+        </div>
+        <div class="flex flex-col flex-wrap gap-4 sm:flex-row">
+          <NeTextInput
+            v-model="filter"
+            class="mr-auto sm:max-w-sm"
+            :placeholder="t('standalone.threat_shield.filter_blocklists')"
+            is-search
+          />
+          <SearchBannedIp />
+        </div>
+        <BlocklistTable
+          v-if="filteredBlocklists.length > 0"
+          :blocklists="filteredBlocklists"
+          :disable-toggles="isTogglingBlocklistEnabled"
+          kind="ip"
+          @toggle-blocklist="toggleBlocklistEnable" />
+        <NeEmptyState
+          v-else
+          :title="t('standalone.threat_shield.no_blacklists_found')"
+          :icon="['fas', 'shield']"
+      /></template>
+    </template>
+  </div>
+</template>
